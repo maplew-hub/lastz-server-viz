@@ -184,7 +184,7 @@ def load_data_local():
     def _col(name):
         return f"p.{name}" if name in have else "NULL"
     players_df = pd.read_sql_query(f"""
-        SELECT p.name AS Name, p.alliance_id AS [Alliance ID],
+        SELECT p.uid AS UID, p.name AS Name, p.alliance_id AS [Alliance ID],
                p.alliance_abbr AS Tag, p.alliance_name AS Alliance,
                p.hq_level AS HQ, p.server AS Server,
                p.original_server AS [Orig Server], p.s3_server AS [S3 Server],
@@ -231,6 +231,58 @@ def load_data_sheets():
     if "Server" not in players_df.columns and "Current Server" in players_df.columns:
         players_df = players_df.rename(columns={"Current Server": "Server"})
     return players_df, alliances_df
+
+# ── Scan history (Growth tab) ────────────────────────────────────────────────
+# Loaded separately from players/alliances so a missing or half-written history
+# only affects the Growth tab. Both sources give one row per scan:
+# UID, Date, Migrate, Name, Tag, Alliance.
+
+HIST_COLS = ["UID", "Date", "Migrate", "Name", "Tag", "Alliance"]
+
+def load_history_local():
+    con = sqlite3.connect(LOCAL_DB)
+    have = {r[1] for r in con.execute("PRAGMA table_info(power_history)")}
+    al = ("alliance_abbr, alliance_name" if "alliance_abbr" in have
+          else "NULL AS alliance_abbr, NULL AS alliance_name")
+    df = pd.read_sql_query(f"""
+        SELECT uid, scan_date, migrate_power, name, {al}
+        FROM power_history WHERE migrate_power IS NOT NULL
+        ORDER BY uid, scan_date
+    """, con)
+    con.close()
+    df.columns = HIST_COLS
+    return df
+
+def load_history_sheets():
+    """Migrate Scout's "Scan History" tab: one row per player, Scans = JSON list of
+    [date, migrate_power, name, tag, alliance] oldest first."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+    creds = Credentials.from_service_account_info(
+        st.secrets["gcp_service_account"], scopes=SCOPES
+    )
+    sh = gspread.authorize(creds).open_by_key(st.secrets["sheet_id"])
+    try:
+        recs = sh.worksheet("Scan History").get_all_records()
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame(columns=HIST_COLS)
+    rows = []
+    for r in recs:
+        try:
+            scans = json.loads(r.get("Scans") or "[]")
+        except (TypeError, ValueError):
+            continue
+        uid = str(r.get("UID", ""))
+        rows.extend([uid] + list(sc[:5]) for sc in scans)
+    return pd.DataFrame(rows, columns=HIST_COLS)
+
+@st.cache_data(ttl=60 if os.path.exists(LOCAL_DB) else 300)
+def load_history():
+    df = load_history_local() if os.path.exists(LOCAL_DB) else load_history_sheets()
+    df["UID"] = df["UID"].astype(str)
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.date
+    df["Migrate"] = pd.to_numeric(df["Migrate"], errors="coerce")
+    return df.dropna(subset=["Date", "Migrate"])
 
 def load_data():
     if os.path.exists(LOCAL_DB):
@@ -576,9 +628,9 @@ top_players = (
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
 
-tab5, tab1, tab2, tab3, tab7, tab4, tab6 = st.tabs([
+tab5, tab1, tab2, tab3, tab7, tab4, tab6, tab8 = st.tabs([
     "⚖️ Tale of the Tape", "📊 Server Totals", "📦 Power Distribution", "🏰 Alliances", "🎯 Drilldown",
-    "🔍 Player Table", "🔄 Migration Turnover"
+    "🔍 Player Table", "🔄 Migration Turnover", "📈 Growth"
 ])
 
 
@@ -1545,3 +1597,240 @@ with tab6:
                 disp[display_cols].style.format({c: fmt_compact_2dp for c in disp_compact_cols}),
                 hide_index=True, width='stretch')
             st.caption(f"{len(disp):,} players shown")
+
+
+# ── Tab 8: Growth ─────────────────────────────────────────────────────────────
+# Same logic as Migrate Scout's Growth tab (compute_growth / detect_sweeps in
+# migrate_scout.py) — keep the two in step.
+
+GROWTH_WINDOWS = (7, 15, 30, 60)
+SWEEP_DAY_MIN = 2000        # a sweep day has at least this many snapshots…
+SWEEP_MIN_SNAPSHOTS = 4000  # …and a sweep (days ≤2 apart) at least this many in total
+SWEEP_MAX_GAP_DAYS = 2
+
+def detect_sweeps(hist):
+    """[(start_date, end_date, n)] oldest first — the big top-alliance scans."""
+    days = hist.groupby("Date").size()
+    sweeps = []
+    for d, n in days[days >= SWEEP_DAY_MIN].sort_index().items():
+        if sweeps and (d - sweeps[-1][1]).days <= SWEEP_MAX_GAP_DAYS:
+            sweeps[-1][1] = d
+            sweeps[-1][2] += int(n)
+        else:
+            sweeps.append([d, d, int(n)])
+    return [tuple(x) for x in sweeps if x[2] >= SWEEP_MIN_SNAPSHOTS]
+
+def compute_growth(snaps, today, sweeps):
+    """snaps: [(date, migrate)] oldest first. For each N-day window the value on
+    the cutoff is interpolated between the scans either side (or the first scan
+    if it's within N/4 days after), the change to the latest scan is scaled to N
+    days, and it's blank when the scans cover less than half the window. Since
+    Sweep = raw change since the player's scan in the last sweep that ended
+    before their latest scan."""
+    d_last, v_last = snaps[-1]
+    out = {}
+    for n in GROWTH_WINDOWS:
+        out[n] = None
+        cutoff = today.toordinal() - n
+        if d_last.toordinal() <= cutoff:
+            continue
+        prev = nxt = None
+        for d, v in snaps:
+            if d.toordinal() <= cutoff:
+                prev = (d, v)
+            else:
+                nxt = (d, v)
+                break
+        if prev is not None:
+            (dp, vp), (dn, vn) = prev, nxt
+            start = cutoff
+            v_start = vp + (vn - vp) * (cutoff - dp.toordinal()) / (dn.toordinal() - dp.toordinal())
+        else:
+            d0, v0 = snaps[0]
+            if d0.toordinal() - cutoff > n / 4:
+                continue
+            start, v_start = d0.toordinal(), v0
+        covered = d_last.toordinal() - start
+        if covered <= 0 or covered < n / 2:
+            continue
+        g = (v_last - v_start) * n / covered
+        out[n] = (g, g / v_start * 100 if v_start else None)
+    since = None
+    for s_start, s_end, _ in reversed(sweeps):
+        if s_end >= d_last:
+            continue
+        base = [v for d, v in snaps if s_start <= d <= s_end]
+        if base:
+            g = v_last - base[-1]
+            since = (g, g / base[-1] * 100 if base[-1] else None, s_start)
+        break
+    return d_last, out, since
+
+@st.cache_data(ttl=60 if os.path.exists(LOCAL_DB) else 300)
+def growth_table(today_iso):
+    """One row per player with history: growth columns as raw numbers and %."""
+    from datetime import date as _date
+    today = _date.fromisoformat(today_iso)
+    hist = load_history()
+    sweeps = detect_sweeps(hist)
+    players, _ = load_and_prepare_data()
+    if "UID" not in players.columns or hist.empty:
+        return pd.DataFrame(), sweeps
+    players = players.assign(UID=players["UID"].astype(str))
+    snaps_by_uid = {uid: list(zip(g["Date"], g["Migrate"]))
+                    for uid, g in hist.groupby("UID", sort=False)}
+    recs = []
+    for p in players[["UID", "Name", "Tag", "Alliance", "Alliance ID", "Server",
+                      "Power", "Migrate Power"]].itertuples(index=False):
+        snaps = snaps_by_uid.get(p.UID)
+        if not snaps:
+            continue
+        last, grow, since = compute_growth(snaps, today, sweeps)
+        rec = {"UID": p.UID, "Name": p.Name, "Tag": p.Tag, "Alliance": p.Alliance,
+               "Alliance ID": p[4], "Server": p.Server, "Power": p.Power,
+               "Migrate Power": p[7], "Last Scan": last, "Scans": len(snaps)}
+        for n in GROWTH_WINDOWS:
+            rec[f"{n}d"] = grow[n][0] if grow[n] else None
+            rec[f"{n}d %"] = grow[n][1] if grow[n] else None
+        rec["Since Sweep"] = since[0] if since else None
+        rec["Since Sweep %"] = since[1] if since else None
+        rec["Sweep"] = since[2] if since else None
+        recs.append(rec)
+    return pd.DataFrame(recs), sweeps
+
+@st.dialog("Scan history")
+def growth_history_dialog(uid, name):
+    h = load_history()
+    h = h[h["UID"] == uid].sort_values("Date", ascending=False)
+    st.markdown(f"**{name}** · {len(h)} scan{'s' if len(h) != 1 else ''}")
+    disp = pd.DataFrame({
+        "Date": h["Date"].astype(str).values,
+        "Name": h["Name"].fillna("—").values,
+        "Alliance": [f"[{t}] {a}" if pd.notna(t) and t != "" else (a if pd.notna(a) and a else "—")
+                     for t, a in zip(h["Tag"], h["Alliance"])],
+        "Migrate Power": h["Migrate"].values,
+    })
+    # Highlight scans where the name or (known) alliance differs from the scan before.
+    names, tags = h["Name"].tolist(), h["Tag"].tolist()
+    changed = [i + 1 < len(names) and (names[i] != names[i + 1] or
+               (pd.notna(tags[i]) and pd.notna(tags[i + 1]) and tags[i] != tags[i + 1]))
+               for i in range(len(names))]
+    styler = (disp.style
+              .apply(lambda r: ["background-color:#5a4a1a" if changed[r.name] else ""] * len(r), axis=1)
+              .format({"Migrate Power": fmt_compact_2dp}))
+    st.dataframe(styler, hide_index=True, width="stretch")
+    st.caption("Alliance wasn't recorded with scans before 2026-11-09, so most older rows show —.")
+
+def _parse_power_text(s):
+    """'100M', '1.5B', '500k' or a plain number → float, blank/invalid → None."""
+    s = (s or "").strip().upper().replace(",", "")
+    if not s:
+        return None
+    mult = {"B": 1e9, "M": 1e6, "K": 1e3}.get(s[-1], 1)
+    try:
+        return float(s[:-1] if mult != 1 else s) * mult
+    except ValueError:
+        return None
+
+with tab8:
+    st.subheader("📈 Growth")
+    from datetime import date as _date
+    gdf, g_sweeps = growth_table(_date.today().isoformat())
+    if gdf.empty:
+        st.info("No scan history in the data source yet — run Sync to Sheets in Migrate Scout "
+                "(it now writes a Scan History tab and a UID column).")
+        st.stop()
+
+    sweep_txt = ", ".join(f"{a:%b %-d}" + (f"–{b:%-d}" if b != a else "")
+                          for a, b, _ in g_sweeps) or "none yet"
+    st.caption("Migrate power growth per player. 7d/15d/30d/60d: the value on the cutoff date is "
+               "interpolated between the scans either side of it, and the change to the latest "
+               "scan is scaled to the full window so players scanned on different days compare "
+               "fairly. Blank = scans cover less than half the window. Since Sweep = raw change "
+               f"since the player's scan in the last big sweep before their latest one (sweeps: {sweep_txt}). "
+               "Click a row for that player's scan history.")
+
+    f1 = st.columns([2, 1, 3])
+    g_search = f1[0].text_input("Search name or alliance", key="growth_search")
+    srv_opts = ["All"] + sorted(gdf["Server"].dropna().astype(int).unique().tolist())
+    g_server = f1[1].selectbox("Server", srv_opts, key="growth_server")
+    al_src = gdf if g_server == "All" else gdf[gdf["Server"] == g_server]
+    al_key = "Alliance ID" if al_src["Alliance ID"].notna().any() else "Tag"
+    al_groups = (al_src.dropna(subset=[al_key])
+                 .groupby(al_key)
+                 .agg(Tag=("Tag", "first"), Alliance=("Alliance", "first"),
+                      Server=("Server", "first"), n=("UID", "size"))
+                 .sort_values(["Server", "n"], ascending=[True, False]))
+    al_labels = {f"[{r.Tag}] {r.Alliance} ({r.Server})": k for k, r in al_groups.iterrows()}
+    g_alliance = f1[2].selectbox("Alliance", ["All"] + list(al_labels), key="growth_alliance")
+
+    f2 = st.columns([1, 1, 1, 1, 1, 1])
+    g_pmin = f2[0].text_input("Power min", placeholder="e.g. 300M", key="growth_pmin")
+    g_pmax = f2[1].text_input("Power max", key="growth_pmax")
+    g_mmin = f2[2].text_input("Migrate min", placeholder="e.g. 160M", key="growth_mmin")
+    g_mmax = f2[3].text_input("Migrate max", key="growth_mmax")
+    g_pct = f2[4].toggle("Show %", key="growth_pct")
+    g_hasdata = f2[5].toggle("Has growth data", value=True, key="growth_hasdata")
+
+    view = gdf
+    if g_search.strip():
+        q = g_search.strip().lower()
+        view = view[view["Name"].astype(str).str.lower().str.contains(q, regex=False)
+                    | view["Alliance"].astype(str).str.lower().str.contains(q, regex=False)
+                    | view["Tag"].astype(str).str.lower().str.contains(q, regex=False)]
+    if g_server != "All":
+        view = view[view["Server"] == g_server]
+    if g_alliance != "All":
+        view = view[view[al_key] == al_labels[g_alliance]]
+    for txt, col, op in ((g_pmin, "Power", "ge"), (g_pmax, "Power", "le"),
+                         (g_mmin, "Migrate Power", "ge"), (g_mmax, "Migrate Power", "le")):
+        v = _parse_power_text(txt)
+        if v is not None:
+            view = view[getattr(pd.to_numeric(view[col], errors="coerce"), op)(v)]
+    growth_cols = [f"{n}d" for n in GROWTH_WINDOWS] + ["Since Sweep"]
+    if g_hasdata:
+        view = view[view[growth_cols].notna().any(axis=1)]
+
+    view = view.reset_index(drop=True)
+    sfx = " %" if g_pct else ""
+    out = pd.DataFrame({
+        "Name": view["Name"], "Alliance": [f"[{t}] {a}" if t else a for t, a in
+                                           zip(view["Tag"], view["Alliance"])],
+        "Server": view["Server"],
+        "Power": pd.to_numeric(view["Power"], errors="coerce") / 1e6,
+        "Migrate Power": pd.to_numeric(view["Migrate Power"], errors="coerce") / 1e6,
+        "Last Scan": pd.to_datetime(view["Last Scan"]),
+        **{c: view[c + sfx] if g_pct else view[c] / 1e6 for c in growth_cols},
+        "Sweep": pd.to_datetime(view["Sweep"]),
+    }).reset_index(drop=True)
+    uids = view["UID"].tolist()
+    names = view["Name"].tolist()
+    out = out.sort_values("30d", ascending=False, na_position="last")
+    order = out.index.tolist()
+    out = out.reset_index(drop=True)
+
+    g_fmt = "%+.1f%%" if g_pct else "%+.2fM"
+    event = st.dataframe(
+        out, hide_index=True, width="stretch", height=620,
+        on_select="rerun", selection_mode="single-row", key="growth_table",
+        column_config={
+            "Server": st.column_config.NumberColumn(format="%d"),
+            "Power": st.column_config.NumberColumn(format="%.2fM"),
+            "Migrate Power": st.column_config.NumberColumn(format="%.2fM"),
+            "Last Scan": st.column_config.DateColumn(format="YYYY-MM-DD"),
+            "Sweep": st.column_config.DateColumn(format="MMM D"),
+            **{c: st.column_config.NumberColumn(c, format=g_fmt) for c in growth_cols},
+        })
+    st.caption(f"{len(out):,} players · click a column header to sort")
+
+    sel = event.selection.rows if event and event.selection else []
+    if sel:
+        i = order[sel[0]]
+        uid = uids[i]
+        # Open once per new selection; closing the dialog doesn't reopen it on the
+        # next rerun (filter change etc.) — pick another row, or re-select this one.
+        if st.session_state.get("growth_pop_uid") != uid:
+            st.session_state["growth_pop_uid"] = uid
+            growth_history_dialog(uid, names[i])
+    else:
+        st.session_state["growth_pop_uid"] = None
