@@ -1101,6 +1101,7 @@ with tab4:
 
     display_cols = ["Range", "Server", "Name", "Tag", "Alliance", "HQ", "Candidate",
                      "Package", "Max Power", "Power", "Migrate Power",
+                     "Science", "Hero Power", "Tank",
                      "Last Seen", "Scan Age (Days)"]
     display_cols = [c for c in display_cols if c in tbl.columns]
 
@@ -1145,7 +1146,10 @@ with tab4:
     capped = tbl.sort_values("Power", ascending=False).head(pt_limit) if was_capped else tbl
 
     disp = capped[display_cols].sort_values(["Server", "Max Power"], ascending=[True, False]).copy()
-    styler = disp.style.format({c: fmt_compact_2dp for c in numeric_cols if c in disp.columns})
+    pt_renames = {"Science": "Science Power", "Tank": "Tank Power"}
+    disp = disp.rename(columns=pt_renames)
+    pt_fmt_cols = [pt_renames.get(c, c) for c in numeric_cols]
+    styler = disp.style.format({c: fmt_compact_2dp for c in pt_fmt_cols if c in disp.columns})
     if "Scan Age (Days)" in disp.columns:
         styler = styler.map(_scan_age_style, subset=["Scan Age (Days)"])
 
