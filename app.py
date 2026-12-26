@@ -660,7 +660,7 @@ with tab_rec:
     rec_ctx = recruiting.recruiting_tab(players_df, load_history, _parse_power_text,
                                         _ls_get_json, _ls_set_json)
 with tab_master:
-    recruiting.master_tab(rec_ctx)
+    recruiting.master_tab(rec_ctx, players_df, load_history)
 
 
 # ── Shared: server order by total power (used by tab1 + tab2) ────────────────

@@ -162,8 +162,11 @@ def _codes():
 def _me():
     return st.session_state["rec_user"]["name"]
 
+def _signed_in():
+    return "rec_user" in st.session_state
+
 def _is_lead():
-    return st.session_state["rec_user"]["lead"]
+    return _signed_in() and st.session_state["rec_user"]["lead"]
 
 def _same_person(a, b):
     return a.strip().casefold() == b.strip().casefold()
@@ -668,11 +671,24 @@ def recruiting_tab(players_df, load_history, parse_power, ls_get, ls_set):
 
 # ── Tab: Master List ─────────────────────────────────────────────────────────
 
-def master_tab(ctx):
-    if ctx is None:
-        st.info("Sign in on the Recruiting tab to see everyone's packages together.")
-        return
+# Shown only to signed-in recruiters. Everyone else can view the rest of the list.
+PRIVATE_COLS = ["Contact", "Next step", "Follow up", "Note"]
+
+def _public(df):
+    return df if _signed_in() else df.drop(columns=PRIVATE_COLS, errors="ignore")
+
+def master_tab(ctx, players_df, load_history):
+    """Open to everyone, view only. ctx is None when nobody is signed in."""
     st.subheader("Master List")
+    if ctx is None:
+        try:
+            ctx = Ctx(players_df, load_history)
+        except Exception as e:
+            st.error(f"Couldn't load the recruiting lists: {e}")
+            return
+    if not _signed_in():
+        st.caption("Everyone's recruiting packages together. View only: recruiters sign in on the "
+                   "Recruiting tab to make changes.")
     if not ctx.pkgs:
         st.info("Nobody has made a package yet.")
     else:
@@ -696,6 +712,8 @@ def master_tab(ctx):
         _people_table(ctx, mem)
     if _is_lead():
         _settings(ctx)
+    if not _signed_in():
+        return
     with st.expander("Recent activity"):
         log = ctx.data[rs.T_LOG][-50:][::-1]
         if log:
@@ -756,9 +774,9 @@ def _package_table(ctx, pk, mem):
                                                            "Scouting", "On hold", "Declined"])})
     t = t.sort_values(["_s", "Migrate power"], ascending=[True, False]).drop(columns="_s")
     due = t[[d is not None and pd.notna(d) and d <= date.today() for d in t["Follow up"]]]
-    if len(due):
+    if len(due) and _signed_in():
         st.warning("Follow up due: " + ", ".join(f"{r.Package} ({r.Recruiter})" for r in due.itertuples()))
-    st.dataframe(t, hide_index=True, width="stretch",
+    st.dataframe(_public(t), hide_index=True, width="stretch",
                  column_config={"Migrate power": st.column_config.NumberColumn(format="%.0fM"),
                                 "Follow up": st.column_config.DateColumn(format="MMM D")})
 
@@ -789,6 +807,7 @@ def _people_table(ctx, mem):
         "Likely score": pd.to_numeric(d["Likely At Migration"], errors="coerce") / 1e6,
         "Likely tier": d["Likely Tier"], "Said": d["Player Stage"], "Package": d["Package"],
         "Note": d["Note"], "Last scan": d["Last Scan"]})
+    out = _public(out)
     st.dataframe(_style_tiers(out.reset_index(drop=True), ["Tier now", "Likely tier"]),
                  hide_index=True, width="stretch",
                  column_config={**SCORE_COLS, "Server": st.column_config.TextColumn(width="small")})
@@ -798,7 +817,7 @@ def _people_table(ctx, mem):
     old = [m for m in _unique(mem) if m["UID"]
            and (ctx.info.get(m["UID"], {}).get("age") is None
                 or ctx.info[m["UID"]]["age"] >= STALE_DAYS)]
-    if old and b.button(f"Ask for a scan of {len(old)} old ones", key="rec_m_scan",
+    if old and _signed_in() and b.button(f"Ask for a scan of {len(old)} old ones", key="rec_m_scan",
                         help=f"Last scanned {STALE_DAYS} or more days ago, or never"):
         _request_scan(ctx, old, "Master List, old scans")
     c.caption(f"{len(out):,} players. The spreadsheet's {rs.T_MASTER} tab has the full list and "
