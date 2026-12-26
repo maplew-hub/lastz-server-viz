@@ -8,6 +8,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 from streamlit_local_storage import LocalStorage
 
+import recruiting
+
 st.set_page_config(page_title="Last Z — Server Intel", layout="wide", page_icon="⚔️")
 
 LOCAL_DB = os.path.expanduser("~/lastz-tools/data/players.db")
@@ -628,9 +630,10 @@ top_players = (
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
 
-tab5, tab1, tab2, tab3, tab7, tab4, tab6, tab8 = st.tabs([
+tab5, tab1, tab2, tab3, tab7, tab4, tab6, tab8, tab_rec, tab_master = st.tabs([
     "⚖️ Tale of the Tape", "📊 Server Totals", "📦 Power Distribution", "🏰 Alliances", "🎯 Drilldown",
-    "🔍 Player Table", "🔄 Migration Turnover", "📈 Growth"
+    "🔍 Player Table", "🔄 Migration Turnover", "📈 Growth",
+    "🤝 Recruiting", "📋 Master List"
 ])
 
 
@@ -1021,7 +1024,7 @@ with tab7:
             "Server":          st.column_config.NumberColumn(format="%d"),
             "HQ":              st.column_config.NumberColumn(format="%d"),
             "Scan Age (Days)": st.column_config.NumberColumn(format="%d"),
-            "Candidate":       st.column_config.CheckboxColumn("Candidate", disabled=True),
+            "Candidate":       st.column_config.CheckboxColumn("Old candidate", disabled=True),
         },
     )
     cap_note = (f" (capped at {dd_cap:,} by highest Power — narrow the filters above to see more)"
@@ -1074,7 +1077,9 @@ with tab4:
     pt_package_opts = sorted(p for p in pt_df["Package"].dropna().unique().tolist() if p)
     pt_package = fc3.multiselect("Package", pt_package_opts, key="pt_package")
 
-    pt_candidate_only = fc4.checkbox("Candidates only", key="pt_candidate")
+    pt_candidate_only = fc4.checkbox("Old candidates only", key="pt_candidate",
+                                     help="Flags from the last migration, kept for the record. "
+                                          "Current recruiting is on the Recruiting tab.")
 
     pt_range_opts = ["All"] + [label for label, _, _ in SERVER_RANGES] + ["Other"]
     pt_range_choice = fc5.selectbox("Range", pt_range_opts, key="pt_range")
@@ -1123,7 +1128,7 @@ with tab4:
         if int_col in display_cols:
             column_config[int_col] = st.column_config.NumberColumn(format="%d")
     if "Candidate" in display_cols:
-        column_config["Candidate"] = st.column_config.CheckboxColumn("Candidate", disabled=True)
+        column_config["Candidate"] = st.column_config.CheckboxColumn("Old candidate", disabled=True)
     if "Range" in display_cols:
         column_config["Range"] = st.column_config.Column("Range", width="medium")
 
@@ -1735,6 +1740,16 @@ def _parse_power_text(s):
         return float(s[:-1] if mult != 1 else s) * mult
     except ValueError:
         return None
+
+# ── Recruiting tabs (recruiting.py) ──────────────────────────────────────────
+# Before the Growth tab, whose st.stop() on missing history would skip them.
+
+with tab_rec:
+    rec_ctx = recruiting.recruiting_tab(players_df, load_history, _parse_power_text,
+                                        _ls_get_json, _ls_set_json)
+with tab_master:
+    recruiting.master_tab(rec_ctx)
+
 
 with tab8:
     st.subheader("📈 Growth")
