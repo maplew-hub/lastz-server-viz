@@ -630,11 +630,30 @@ top_players = (
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
 
-tab5, tab1, tab2, tab3, tab7, tab4, tab6, tab8, tab_rec, tab_master = st.tabs([
-    "⚖️ Tale of the Tape", "📊 Server Totals", "📦 Power Distribution", "🏰 Alliances", "🎯 Drilldown",
-    "🔍 Player Table", "🔄 Migration Turnover", "📈 Growth",
-    "🤝 Recruiting", "📋 Master List"
+tab_rec, tab_master, tab7, tab5, tab1, tab2, tab3, tab4, tab6, tab8 = st.tabs([
+    "🤝 Recruiting", "📋 Master List", "🎯 Drilldown", "⚖️ Tale of the Tape", "📊 Server Totals",
+    "📦 Power Distribution", "🏰 Alliances", "🔍 Player Table", "🔄 Migration Turnover", "📈 Growth"
 ])
+
+def _parse_power_text(s):
+    """'100M', '1.5B', '500k' or a plain number → float, blank/invalid → None."""
+    s = (s or "").strip().upper().replace(",", "")
+    if not s:
+        return None
+    mult = {"B": 1e9, "M": 1e6, "K": 1e3}.get(s[-1], 1)
+    try:
+        return float(s[:-1] if mult != 1 else s) * mult
+    except ValueError:
+        return None
+
+# ── Recruiting tabs (recruiting.py) ──────────────────────────────────────────
+# Rendered before the other tabs: an st.stop() in any of them would skip these.
+
+with tab_rec:
+    rec_ctx = recruiting.recruiting_tab(players_df, load_history, _parse_power_text,
+                                        _ls_get_json, _ls_set_json)
+with tab_master:
+    recruiting.master_tab(rec_ctx)
 
 
 # ── Shared: server order by total power (used by tab1 + tab2) ────────────────
@@ -1729,27 +1748,6 @@ def growth_history_dialog(uid, name):
               .format({"Migrate Power": fmt_compact_2dp}))
     st.dataframe(styler, hide_index=True, width="stretch")
     st.caption("Alliance wasn't recorded with scans before 2026-11-09, so most older rows show —.")
-
-def _parse_power_text(s):
-    """'100M', '1.5B', '500k' or a plain number → float, blank/invalid → None."""
-    s = (s or "").strip().upper().replace(",", "")
-    if not s:
-        return None
-    mult = {"B": 1e9, "M": 1e6, "K": 1e3}.get(s[-1], 1)
-    try:
-        return float(s[:-1] if mult != 1 else s) * mult
-    except ValueError:
-        return None
-
-# ── Recruiting tabs (recruiting.py) ──────────────────────────────────────────
-# Before the Growth tab, whose st.stop() on missing history would skip them.
-
-with tab_rec:
-    rec_ctx = recruiting.recruiting_tab(players_df, load_history, _parse_power_text,
-                                        _ls_get_json, _ls_set_json)
-with tab_master:
-    recruiting.master_tab(rec_ctx)
-
 
 with tab8:
     st.subheader("📈 Growth")
