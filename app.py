@@ -524,12 +524,19 @@ def prepare(players_df, alliances_df):
 
 # ── Header ────────────────────────────────────────────────────────────────────
 
-GANDALF_NAME = "gandalfdabae"
+GANDALF_UID = "1293646991000246"  # by ID, since they rename (GandalfDaBae → Ġandalfęratų)
 
 title_col, gandalf_col = st.columns([5, 1])
 with title_col:
     st.title("⚔️ Last Z — Server Intel")
-with gandalf_col:
+# Hidden on the first two tabs (Recruiting, Master List), where it doesn't belong. The
+# :not() skips tab sets nested inside a tab. Invisible rather than removed on wide
+# screens so the page doesn't jump; on phones it would leave a gap, so it's removed.
+_ON_RECRUITING = ("body:has([role=tab]:nth-child(-n+2)[aria-selected=true]:not([role=tabpanel] *)) "
+                  ".st-key-gandalf_box")
+st.html(f"<style>{_ON_RECRUITING} * {{visibility:hidden !important}} "
+        f"@media (max-width:640px) {{{_ON_RECRUITING} {{display:none}}}}</style>")
+with gandalf_col, st.container(key="gandalf_box"):
     st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
     st.caption("Can Gandalf play?")
 
@@ -557,7 +564,7 @@ exclude_gandalf = st.session_state.gandalf_no
 try:
     players_df, alliances_df = load_and_prepare_data()
     if exclude_gandalf:
-        players_df = players_df[players_df["Name"].str.lower() != GANDALF_NAME].copy()
+        players_df = players_df[players_df["UID"].map(recruiting.rs.clean_uid) != GANDALF_UID].copy()
 except Exception as e:
     st.error(f"Failed to load data: {e}")
     st.stop()
