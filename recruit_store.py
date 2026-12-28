@@ -13,6 +13,10 @@ import threading
 import uuid
 from datetime import date, datetime, timezone
 
+import pandas as pd
+
+LOADED_MTIME = os.path.getmtime(__file__)   # app.py reloads this module when the file is newer
+
 T_PACKAGES = "Recruit Packages"
 T_MEMBERS  = "Recruit Players"
 T_SETTINGS = "Recruit Settings"
@@ -62,6 +66,17 @@ OWN_PACE_WEIGHT = 0.5
 
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+def csv_bytes(df):
+    """CSV that Excel opens correctly: UTF-8 with a BOM, so Korean etc. names survive, and
+    text that Excel would run as a formula (a player named "=1+1") kept as text."""
+    out = df.copy()
+    for c in out.columns:
+        if pd.api.types.is_float_dtype(out[c]) and (out[c].dropna() % 1 == 0).all():
+            out[c] = out[c].astype("Int64")   # 35, not 35.0
+        elif not (pd.api.types.is_numeric_dtype(out[c]) or pd.api.types.is_datetime64_any_dtype(out[c])):
+            out[c] = [f"'{v}" if isinstance(v, str) and v[:1] in "=+-@\t\r" and v else v for v in out[c]]
+    return out.to_csv(index=False).encode("utf-8-sig")
 
 def new_id():
     return uuid.uuid4().hex[:10]

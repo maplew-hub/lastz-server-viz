@@ -19,6 +19,8 @@ import streamlit as st
 
 import recruit_store as rs
 
+LOADED_MTIME = os.path.getmtime(__file__)   # app.py reloads this module when the file is newer
+
 TIER_COLOR = {"Elite": "#e76f51", "Advanced": "#e9c46a", "Medium": "#2a9d8f",
               "Regular": "#6c8ea4", rs.UNSCANNED: "#777777"}
 STALE_DAYS = 7
@@ -812,7 +814,7 @@ def _people_table(ctx, mem):
                  hide_index=True, width="stretch",
                  column_config={**SCORE_COLS, "Server": st.column_config.TextColumn(width="small")})
     a, b, c = st.columns([1.2, 1.6, 3])
-    a.download_button("Download CSV", out.to_csv(index=False).encode("utf-8-sig"),
+    a.download_button("Download CSV", rs.csv_bytes(out),
                       "recruiting-master-list.csv", "text/csv", key="rec_m_csv")
     old = [m for m in _unique(mem) if m["UID"]
            and (ctx.info.get(m["UID"], {}).get("age") is None

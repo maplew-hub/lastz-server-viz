@@ -1,3 +1,4 @@
+import importlib
 import os
 import math
 import json
@@ -8,7 +9,15 @@ import plotly.express as px
 import plotly.graph_objects as go
 from streamlit_local_storage import LocalStorage
 
+import recruit_store
 import recruiting
+
+# After a push, Streamlit Cloud can run the new app.py against the old copies of these
+# still in memory, which crashed the site on 2026-12-28. Reload them if the files changed.
+if any(getattr(m, "LOADED_MTIME", None) != os.path.getmtime(m.__file__)
+       for m in (recruit_store, recruiting)):
+    importlib.reload(recruit_store)
+    importlib.reload(recruiting)
 
 st.set_page_config(page_title="Last Z — Server Intel", layout="wide", page_icon="⚔️")
 
@@ -1190,6 +1199,20 @@ with tab4:
         caption += " (capped by highest Power — raise \"Max rows shown\" or narrow filters to see more)"
     caption += f". Scan Age highlighted yellow past {STALE_CUTOFF_DAYS} days, red past {STALE_CUTOFF_DAYS_RED}."
     st.caption(caption)
+
+    # Every matching player, not just the rows shown, with full unrounded numbers.
+    @st.cache_data(ttl=300, max_entries=10, show_spinner=False)
+    def _player_csv(_tbl, key):
+        return recruit_store.csv_bytes(
+            _tbl[display_cols].sort_values(["Server", "Max Power"], ascending=[True, False])
+            .rename(columns={**pt_renames, "Candidate": "Old Candidate"}))
+
+    # Rebuilt only when the matching players or their numbers change, not on every click.
+    csv_key = int(pd.util.hash_pandas_object(tbl[["UID", "Power", "Migrate Power"]]).sum()) \
+        if "UID" in tbl else (matched_count, float(tbl["Power"].sum()))
+    st.download_button(f"Download {matched_count:,} players (CSV for Excel)",
+                       _player_csv(tbl, csv_key), "last-z-players.csv", "text/csv",
+                       key="pt_csv", disabled=tbl.empty, on_click="ignore")
 
 
 # ── Tab 5: Tale of the Tape ───────────────────────────────────────────────────
